@@ -3,3 +3,4 @@ zhipuai
 pandas
 sniffio
 httpx
+requests
