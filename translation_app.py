@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import datetime
 
 import pandas as pd
@@ -18,51 +19,74 @@ st.set_page_config(
 st.title("📝 AI笔译助教")
 st.caption("英汉互译多维质量评估与自主学习系统")
 
-# 初始化 Session State，防止点击刷新/下载按钮后右侧诊断报告消失
+# 初始化 Session State
 if "last_result" not in st.session_state:
     st.session_state.last_result = None
+if "last_used_model" not in st.session_state:
+    st.session_state.last_used_model = None
 if "resolved_app_tokens" not in st.session_state:
     st.session_state.resolved_app_tokens = {}
 
-# 与飞书多维表格完全一致的 12 列字段名
+# 与飞书多维表格完全一致的 12 列字段名（请勿随意更改，避免 FieldNameNotFound）
 COLUMNS_ORDER = [
     "Timestamp", "Student_ID", "Direction", "Source_Text", "Target_Text",
     "Category", "Error_Code", "Error_Name", "Severity",
     "Problematic_Segment", "Reason", "Revised_Target"
 ]
 
+FREE_DEFAULT_MODEL = "glm-4.7-flash"
+
 # -----------------------------
-# 2. 侧边栏配置
+# 2. 侧边栏配置与智能分级路由
 # -----------------------------
 with st.sidebar:
-    st.header("⚙️ 系统设置")
-
-    try:
-        api_key = st.secrets["ZHIPU_API_KEY"]
-    except Exception:
-        api_key = ""
-
-    model_name = st.selectbox(
-        "选择大模型",
-        ["glm-4.7-flash", "glm-4-flash-250414", "glm-4-flash", "glm-5.3-flash"],
-        index=0,
-        help="前三个为智谱免费模型（默认推荐 glm-4.7-flash）；glm-5.3-flash 为付费模型"
-    )
-
-    st.divider()
     st.header("🔄 翻译诊断模式")
     translation_direction = st.radio(
         "请选择当前练习的翻译方向：",
         ["汉译英 (C-E)", "英译汉 (E-C)"]
     )
 
-    # 将中国哲学典籍专项诊断设为独立开关，避免影响常规翻译练习
     enable_philosophy_mode = False
     if translation_direction == "汉译英 (C-E)":
         enable_philosophy_mode = st.checkbox(
             "启用中国哲学典籍专项诊断",
             value=False,
-            help="仅在翻译王夫之哲学等中国古典哲学语料时勾选，常规大学英语/笔译练习请保持关闭"
+            help="针对王夫之船山哲学等中国古典哲学典籍英译开启，开启后将自动调用高阶推理模型"
+        )
+
+    st.divider()
+    st.header("⚙️ 模型调度设置")
+
+    try:
+        api_key = st.secrets["ZHIPU_API_KEY"]
+    except Exception:
+        api_key = ""
+
+    routing_mode = st.radio(
+        "调度策略",
+        ["智能分级路由（推荐）", "手动指定模型"],
+        index=0,
+        help="智能分级：常规练习用免费模型，开启哲学典籍专项时自动切换旗舰付费模型"
+    )
+
+    if routing_mode == "智能分级路由（推荐）":
+        pro_model = st.selectbox(
+            "典籍专项调用的付费模型",
+            ["glm-5.4", "glm-5.3-flash"],
+            index=0,
+            help="glm-5.4 推理与典籍义理辨析最强；glm-5.3-flash 速度更快、费用更低"
+        )
+        active_model = pro_model if enable_philosophy_mode else FREE_DEFAULT_MODEL
+        if enable_philosophy_mode:
+            st.info(f"🧠 典籍专项已开启，当前调用：**`{active_model}`**（付费高阶）")
+        else:
+            st.success(f"⚡ 常规练习模式，当前调用：**`{active_model}`**（免费）")
+    else:
+        active_model = st.selectbox(
+            "手动选择大模型",
+            ["glm-4.7-flash", "glm-5.4", "glm-5.3-flash", "glm-4-flash-250414"],
+            index=0,
+            help="glm-4.7-flash / glm-4-flash-250414 免费；glm-5.4 / glm-5.3-flash 需账户有余额"
         )
 
 # -----------------------------
@@ -100,17 +124,13 @@ def get_feishu_tenant_token(app_id, app_secret):
 
 
 def get_effective_app_token(tenant_token, raw_token, table_id):
-    """
-    自动兼容 /base/ 链接（直接就是 app_token）与 /wiki/ 链接（node_token）。
-    先测试直接访问多维表格；若失败再尝试通过知识库接口换取真实 app_token。
-    """
+    """自动兼容 /base/ 与 /wiki/ 链接"""
     cache_key = f"{raw_token}:{table_id}"
     if cache_key in st.session_state.resolved_app_tokens:
         return st.session_state.resolved_app_tokens[cache_key]
 
     headers = {"Authorization": f"Bearer {tenant_token}"}
 
-    # 1. 尝试直接按 /base/ 的 app_token 读取 1 条记录
     test_url = (
         f"https://open.feishu.cn/open-apis/bitable/v1/apps/"
         f"{raw_token}/tables/{table_id}/records?page_size=1"
@@ -123,7 +143,6 @@ def get_effective_app_token(tenant_token, raw_token, table_id):
     except Exception:
         pass
 
-    # 2. 若直接访问未通过，尝试将其作为 /wiki/ 节点转换（需开通 wiki:wiki:readonly）
     wiki_url = f"https://open.feishu.cn/open-apis/wiki/v2/spaces/get_node?token={raw_token}"
     try:
         wiki_resp = requests.get(wiki_url, headers=headers, timeout=10).json()
@@ -136,7 +155,6 @@ def get_effective_app_token(tenant_token, raw_token, table_id):
     except Exception:
         pass
 
-    # 若均失败，返回原值，让后续正式请求抛出精确的飞书错误码便于排查
     return raw_token
 
 
@@ -145,7 +163,6 @@ def _safe_str(val):
 
 
 def _normalize_cell(val):
-    """兼容飞书字段可能返回的纯文本或富文本列表结构"""
     if isinstance(val, list):
         parts = []
         for item in val:
@@ -225,7 +242,7 @@ def save_log(student_id, direction, source_text, target_text, eval_data):
 
 
 def load_logs_from_feishu():
-    """从飞书多维表格拉取全量归档数据，供教师后台预览与 CSV 导出"""
+    """从飞书多维表格拉取全量归档数据"""
     cfg = get_feishu_config()
     if not cfg:
         return pd.DataFrame(columns=COLUMNS_ORDER), "尚未配置飞书 Secrets"
@@ -267,7 +284,6 @@ def load_logs_from_feishu():
             return pd.DataFrame(columns=COLUMNS_ORDER), None
 
         df = pd.DataFrame(all_rows)
-        # 补齐可能为空的列，并按标准列序输出
         for col in COLUMNS_ORDER:
             if col not in df.columns:
                 df[col] = ""
@@ -277,8 +293,23 @@ def load_logs_from_feishu():
 
 
 # -----------------------------
-# 4. 幻觉后处理过滤逻辑
+# 4. JSON 解析与幻觉过滤逻辑
 # -----------------------------
+def _parse_json_response(raw_content):
+    """稳健提取模型输出的 JSON，兼容偶发 Markdown 代码块包裹"""
+    text = (raw_content or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text)
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", text, flags=re.DOTALL)
+        if match:
+            return json.loads(match.group(0))
+        raise
+
+
 def filter_hallucinated_errors(errors, target_text):
     """过滤模型常见的字符级幻觉与无中生有报错"""
     cleaned = []
@@ -310,22 +341,36 @@ def analyze_translation(client, source_text, target_text, model, direction, phil
         special_instruction = ""
         if philosophy_mode:
             special_instruction = """
-        【特别诊断指令（中国哲学典籍模式）】
-        当前语料为中国古典哲学文本（如涉及“理”“气”等核心范畴的王夫之哲学文本）。请重点关注核心义理与文化内涵的准确传递，避免使用机械的容器隐喻（container metaphor）和僵化的二元对立句法结构，倡导重过程、非二元对立的翻译策略。
+        【特别诊断指令：中国古典哲学（重点面向船山哲学）英译专项标准】
+        当前语料为中国古典哲学文本（尤其是王夫之船山哲学文本）。除常规语言质量外，请重点从比较哲学与跨文化阐释视角进行深度诊断：
+        1. 核心义理把关：重点识别是否将“气”“理”“道”“器”“性”等动态生成范畴滑向西方静态实体论或主客二元对立框架。
+        2. 警惕容器隐喻（container metaphor）：避免使用将“理”装入“气”内、或将“道”置于“器”外的空间包容表达（如 contained in / resides inside / housed within）。
+        3. 倡导重过程、非二元对立的阐释策略：鼓励体现内在条理（coherence / pattern）、动态生成（ceaseless generation / ongoing actualization）与体用不二关系的精准英文学术表达。
+        4. 切忌乱贴标签：仅当译文确实存在实体化、二元割裂或容器隐喻偏差时，才在 1.1 Mistranslation 或 2.3 Stylistic Error 中指出并详析；若译文已妥善传达过程性与一体性，应予充分肯定。
+
+        【专项诊断参考范例（Few-shot）】
+        - 范例 A（需纠偏）：
+          原文：“理在气中”
+          学生译文：“Principle is contained inside material force.”
+          诊断要点：属于 1.1 Mistranslation (Major)。将“气”机械译为偏物理实体化的 material force，并用 contained inside 构筑了典型的容器隐喻，割裂了船山哲学中“理即气之理”的内在统一关系。建议改译为：“Coherence is inherent within the dynamic patterning of qi.”（或“Principle operates immanently within qi.”）
+        - 范例 B（需纠偏）：
+          原文：“性日生日成”
+          学生译文：“Human nature is a fixed essence given at birth.”
+          诊断要点：属于 1.1 Mistranslation (Major)。落入西方静态本质主义（fixed essence）陷阱，完全违背船山哲学强调人性在日用实践与气化流行中不断生成的动态特质。建议改译为：“Human nature is continuously born and actualized day by day.”
         """
 
         prompt_template = f"""
-        你是一名严谨、专业的高校英汉笔译教学专家。请基于以下 MQM 框架对学生的【汉译英】译文进行客观评估：
+        你是一名严谨、专业的高校英汉笔译与比较哲学翻译评估专家。请基于以下 MQM 框架对学生的【汉译英】译文进行客观评估：
 
         【MQM 错误分类及严重度定义】
         1. Accuracy:
-           - 1.1 Mistranslation (Major): 核心语义误译。
+           - 1.1 Mistranslation (Major): 核心语义或哲学范畴误译。
            - 1.2 Omission (Major): 关键信息漏译。
            - 1.3 Addition (Minor): 无中生有的增译。
         2. Fluency:
            - 2.1 Grammatical Error (Minor): 英语语法错误（时态、冠词、主谓一致、单复数等）。
            - 2.2 Lexical Error (Minor): 选词不当或搭配不自然。
-           - 2.3 Stylistic Error (Major): 明显的中式英语 (Chinglish) 或表达生硬。
+           - 2.3 Stylistic Error (Major): 明显的中式英语 (Chinglish)、生硬表达或与文本体裁不符的隐喻偏差。
            - 2.4 Misordering (Minor): 语序错误。
         3. Locale:
            - 3.1 Orthographic Error (Trivial): 确凿的拼写、大小写、空格或标点错误。
@@ -335,7 +380,7 @@ def analyze_translation(client, source_text, target_text, model, direction, phil
 
         【严格评审准则（必须遵守）】
         1. 允许零报错：如果学生译文忠实原文、语法正确、表达自然，请务必返回空数组 "errors": []，严禁为了凑数而吹毛求疵或捏造错误。
-        2. 尊重题干提示词：若中文原文括号内已给出指定英文参考词（如“孝道（filial piety）”“道德规范（code of ethics）”），学生使用该词及其合理的单复数/时态变形均视为完全正确，严禁将其判为选词或风格错误。
+        2. 尊重题干提示词：若中文原文括号内已给出指定英文参考词（如“孝道（filial piety）”），学生使用该词及其合理的单复数/时态变形均视为正确，严禁将其判为选词或风格错误。
         3. 严禁拼写幻觉：标注 3.1 Orthographic Error 前，必须逐字符核对原片段；若建议修改的拼写/空格与学生原译文完全一致，禁止输出该条目。
         4. 输出语言规范：reason 和 overall_comment 必须全部使用专业、流畅的简体中文撰写，禁止无故中英夹杂（引用学生译文原词或规范术语时除外）。
 
@@ -394,24 +439,24 @@ def analyze_translation(client, source_text, target_text, model, direction, phil
 
     full_prompt = prompt_template + json_instruction
 
-    response = client.chat.completions.create(
-        model=model,
-        messages=[
+    # glm-5.4 默认开启深度思考，适当提高 max_tokens 防止思考消耗导致 JSON 截断
+    create_kwargs = {
+        "model": model,
+        "messages": [
             {
                 "role": "system",
                 "content": "你是一名严谨客观的高校翻译教学与质量评估专家。请始终使用简体中文进行分析和点评，并严格按照要求的 JSON 结构输出，严禁无中生有地编造错误。"
             },
             {"role": "user", "content": full_prompt}
         ],
-        temperature=0.1,
-        response_format={"type": "json_object"}
-    )
+        "temperature": 0.2 if model == "glm-5.4" else 0.1,
+        "max_tokens": 4096,
+        "response_format": {"type": "json_object"},
+    }
 
-    raw_content = response.choices[0].message.content.strip()
-    if raw_content.startswith("```"):
-        raw_content = raw_content.strip("`").replace("json", "", 1).strip()
-
-    result = json.loads(raw_content)
+    response = client.chat.completions.create(**create_kwargs)
+    raw_content = response.choices[0].message.content
+    result = _parse_json_response(raw_content)
     result["errors"] = filter_hallucinated_errors(result.get("errors", []), target_text)
     return result
 
@@ -441,17 +486,44 @@ with col2:
         elif not source_text.strip() or not student_text.strip():
             st.warning("⚠️ 原文与译文均不能为空。")
         else:
-            with st.spinner(f"AI 助教正在使用 {model_name} 进行 {translation_direction} 诊断..."):
+            used_model = active_model
+            spinner_tip = (
+                f"正在调用旗舰推理模型 {active_model} 进行深度哲学义理诊断（约需 10–25 秒）..."
+                if active_model == "glm-5.4"
+                else f"AI 助教正在使用 {active_model} 进行 {translation_direction} 诊断..."
+            )
+            with st.spinner(spinner_tip):
                 try:
                     client = ZhipuAI(api_key=api_key)
-                    result = analyze_translation(
-                        client,
-                        source_text,
-                        student_text,
-                        model_name,
-                        translation_direction,
-                        philosophy_mode=enable_philosophy_mode
-                    )
+                    try:
+                        result = analyze_translation(
+                            client,
+                            source_text,
+                            student_text,
+                            active_model,
+                            translation_direction,
+                            philosophy_mode=enable_philosophy_mode
+                        )
+                    except Exception as api_err:
+                        err_text = str(api_err)
+                        # 若付费模型余额不足 (code 1113)，自动优雅降级为免费模型，保障演示不中断
+                        if active_model != FREE_DEFAULT_MODEL and ("1113" in err_text or "余额不足" in err_text):
+                            st.warning(
+                                f"⚠️ 付费模型 `{active_model}` 余额不足或无可用资源包，已自动降级为免费模型 "
+                                f"`{FREE_DEFAULT_MODEL}` 完成本次诊断。请在智谱控制台充值后启用高阶诊断。"
+                            )
+                            used_model = FREE_DEFAULT_MODEL
+                            result = analyze_translation(
+                                client,
+                                source_text,
+                                student_text,
+                                used_model,
+                                translation_direction,
+                                philosophy_mode=enable_philosophy_mode
+                            )
+                        else:
+                            raise
+
                     ok, msg = save_log(
                         student_id,
                         translation_direction,
@@ -460,6 +532,7 @@ with col2:
                         result
                     )
                     st.session_state.last_result = result
+                    st.session_state.last_used_model = used_model
                     if ok:
                         st.toast(f"✅ {msg}")
                     else:
@@ -467,9 +540,11 @@ with col2:
                 except Exception as e:
                     st.error(f"系统调用异常: {str(e)}")
 
-    # 从 session_state 渲染报告，避免页面交互刷新时报告消失
     if st.session_state.last_result is not None:
         result = st.session_state.last_result
+        if st.session_state.last_used_model:
+            st.caption(f"本次诊断执行模型：`{st.session_state.last_used_model}`")
+
         errors = result.get("errors", [])
         if errors:
             st.error(f"🔍 检测到 {len(errors)} 处典型错误：")
