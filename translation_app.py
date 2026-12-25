@@ -42,12 +42,11 @@ with st.sidebar:
     except Exception:
         api_key = ""
 
-    # 优先推荐 glm-4-plus / glm-4-air；glm-4-flash 容易产生字符级幻觉
     model_name = st.selectbox(
         "选择大模型",
-        ["glm-4-plus", "glm-4-air", "glm-4", "glm-4-flash"],
+        ["glm-4.7-flash", "glm-4-flash-250414", "glm-4-flash", "glm-5.3-flash"],
         index=0,
-        help="教学演示或严格评估建议使用 glm-4-plus / glm-4-air，flash 版本易出现误报"
+        help="前三个为智谱免费模型（默认推荐 glm-4.7-flash）；glm-5.3-flash 为付费模型"
     )
 
     st.divider()
