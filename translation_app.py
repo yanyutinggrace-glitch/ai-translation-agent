@@ -1,9 +1,10 @@
+import json
+from datetime import datetime
+
+import pandas as pd
+import requests
 import streamlit as st
 from zhipuai import ZhipuAI
-import json
-import os
-import pandas as pd
-from datetime import datetime
 
 # -----------------------------
 # 1. 页面基本配置
@@ -14,105 +15,339 @@ st.set_page_config(
     layout="wide"
 )
 
-# 【修改1：精简了标题，并更新了副标题包含“英汉互译”】
 st.title("📝 AI笔译助教")
 st.caption("英汉互译多维质量评估与自主学习系统")
 
+# 初始化 Session State，防止点击刷新/下载按钮后右侧诊断报告消失
+if "last_result" not in st.session_state:
+    st.session_state.last_result = None
+if "resolved_app_tokens" not in st.session_state:
+    st.session_state.resolved_app_tokens = {}
+
+# 与飞书多维表格完全一致的 12 列字段名
+COLUMNS_ORDER = [
+    "Timestamp", "Student_ID", "Direction", "Source_Text", "Target_Text",
+    "Category", "Error_Code", "Error_Name", "Severity",
+    "Problematic_Segment", "Reason", "Revised_Target"
+]
+
 # -----------------------------
-# 2. 侧边栏配置与数据持久化
+# 2. 侧边栏配置
 # -----------------------------
 with st.sidebar:
     st.header("⚙️ 系统设置")
-    
-    # 【修改2：在后台直接固定 API Key。请把下面引号里的内容换成你真实的 API Key！】
-    api_key = st.secrets["ZHIPU_API_KEY"] 
-    
-    model_name = st.selectbox("选择大模型", ["glm-4-flash", "glm-4"], index=0)
-    
+
+    try:
+        api_key = st.secrets["ZHIPU_API_KEY"]
+    except Exception:
+        api_key = ""
+
+    # 优先推荐 glm-4-plus / glm-4-air；glm-4-flash 容易产生字符级幻觉
+    model_name = st.selectbox(
+        "选择大模型",
+        ["glm-4-plus", "glm-4-air", "glm-4", "glm-4-flash"],
+        index=0,
+        help="教学演示或严格评估建议使用 glm-4-plus / glm-4-air，flash 版本易出现误报"
+    )
+
     st.divider()
     st.header("🔄 翻译诊断模式")
-    translation_direction = st.radio("请选择当前练习的翻译方向：", ["汉译英 (C-E)", "英译汉 (E-C)"])
+    translation_direction = st.radio(
+        "请选择当前练习的翻译方向：",
+        ["汉译英 (C-E)", "英译汉 (E-C)"]
+    )
 
-# 设定学术科研数据记录文件
-LOG_FILE = "student_evaluation_logs.csv"
+    # 将中国哲学典籍专项诊断设为独立开关，避免影响常规翻译练习
+    enable_philosophy_mode = False
+    if translation_direction == "汉译英 (C-E)":
+        enable_philosophy_mode = st.checkbox(
+            "启用中国哲学典籍专项诊断",
+            value=False,
+            help="仅在翻译王夫之哲学等中国古典哲学语料时勾选，常规大学英语/笔译练习请保持关闭"
+        )
+
+# -----------------------------
+# 3. 飞书多维表格云端持久化模块
+# -----------------------------
+def get_feishu_config():
+    """读取飞书配置，未配置时返回 None 避免页面崩溃"""
+    try:
+        cfg = {
+            "app_id": str(st.secrets["FEISHU_APP_ID"]).strip(),
+            "app_secret": str(st.secrets["FEISHU_APP_SECRET"]).strip(),
+            "app_token": str(st.secrets["FEISHU_APP_TOKEN"]).strip(),
+            "table_id": str(st.secrets["FEISHU_TABLE_ID"]).strip(),
+        }
+        if all(cfg.values()):
+            return cfg
+        return None
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=5400, show_spinner=False)
+def get_feishu_tenant_token(app_id, app_secret):
+    """获取飞书 tenant_access_token（有效期2小时，缓存1.5小时）"""
+    url = "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal"
+    resp = requests.post(
+        url,
+        json={"app_id": app_id, "app_secret": app_secret},
+        timeout=10
+    )
+    data = resp.json()
+    if data.get("code") != 0:
+        raise RuntimeError(f"获取飞书 Token 失败 (code={data.get('code')}): {data.get('msg')}")
+    return data["tenant_access_token"]
+
+
+def get_effective_app_token(tenant_token, raw_token, table_id):
+    """
+    自动兼容 /base/ 链接（直接就是 app_token）与 /wiki/ 链接（node_token）。
+    先测试直接访问多维表格；若失败再尝试通过知识库接口换取真实 app_token。
+    """
+    cache_key = f"{raw_token}:{table_id}"
+    if cache_key in st.session_state.resolved_app_tokens:
+        return st.session_state.resolved_app_tokens[cache_key]
+
+    headers = {"Authorization": f"Bearer {tenant_token}"}
+
+    # 1. 尝试直接按 /base/ 的 app_token 读取 1 条记录
+    test_url = (
+        f"https://open.feishu.cn/open-apis/bitable/v1/apps/"
+        f"{raw_token}/tables/{table_id}/records?page_size=1"
+    )
+    try:
+        test_resp = requests.get(test_url, headers=headers, timeout=10).json()
+        if test_resp.get("code") == 0:
+            st.session_state.resolved_app_tokens[cache_key] = raw_token
+            return raw_token
+    except Exception:
+        pass
+
+    # 2. 若直接访问未通过，尝试将其作为 /wiki/ 节点转换（需开通 wiki:wiki:readonly）
+    wiki_url = f"https://open.feishu.cn/open-apis/wiki/v2/spaces/get_node?token={raw_token}"
+    try:
+        wiki_resp = requests.get(wiki_url, headers=headers, timeout=10).json()
+        if wiki_resp.get("code") == 0:
+            node = wiki_resp.get("data", {}).get("node", {})
+            obj_token = node.get("obj_token")
+            if node.get("obj_type") == "bitable" and obj_token:
+                st.session_state.resolved_app_tokens[cache_key] = obj_token
+                return obj_token
+    except Exception:
+        pass
+
+    # 若均失败，返回原值，让后续正式请求抛出精确的飞书错误码便于排查
+    return raw_token
+
+
+def _safe_str(val):
+    return "" if val is None else str(val)
+
+
+def _normalize_cell(val):
+    """兼容飞书字段可能返回的纯文本或富文本列表结构"""
+    if isinstance(val, list):
+        parts = []
+        for item in val:
+            if isinstance(item, dict) and "text" in item:
+                parts.append(str(item["text"]))
+            else:
+                parts.append(str(item))
+        return "".join(parts)
+    return "" if val is None else str(val)
+
 
 def save_log(student_id, direction, source_text, target_text, eval_data):
-    """将每次诊断结果写入本地 CSV，便于导出用于实证研究与数据分析"""
-    records = []
+    """将每次诊断结果批量写入飞书多维表格"""
+    cfg = get_feishu_config()
+    if not cfg:
+        return False, "未在 Secrets 中检测到完整的飞书配置，本次记录未同步云端。"
+
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     errors = eval_data.get("errors", [])
-    
+    revised = _safe_str(eval_data.get("revised_translation", ""))
+
+    feishu_records = []
     if not errors:
-        records.append({
-            "Timestamp": timestamp,
-            "Student_ID": student_id,
-            "Direction": direction,
-            "Source_Text": source_text,
-            "Target_Text": target_text,
-            "Category": "None",
-            "Error_Code": "0.0",
-            "Error_Name": "No Error",
-            "Severity": "None",
-            "Reason": "No major errors identified.",
-            "Revised_Target": eval_data.get("revised_translation", "")
+        feishu_records.append({
+            "fields": {
+                "Timestamp": timestamp,
+                "Student_ID": _safe_str(student_id),
+                "Direction": _safe_str(direction),
+                "Source_Text": _safe_str(source_text),
+                "Target_Text": _safe_str(target_text),
+                "Category": "None",
+                "Error_Code": "0.0",
+                "Error_Name": "No Error",
+                "Severity": "None",
+                "Problematic_Segment": "",
+                "Reason": "译文准确流畅，未检测到明显错误。",
+                "Revised_Target": revised
+            }
         })
     else:
         for err in errors:
-            records.append({
-                "Timestamp": timestamp,
-                "Student_ID": student_id,
-                "Direction": direction,
-                "Source_Text": source_text,
-                "Target_Text": target_text,
-                "Category": err.get("category", ""),
-                "Error_Code": err.get("error_code", ""),
-                "Error_Name": err.get("error_name", ""),
-                "Severity": err.get("severity", ""),
-                "Reason": err.get("reason", ""),
-                "Revised_Target": eval_data.get("revised_translation", "")
+            feishu_records.append({
+                "fields": {
+                    "Timestamp": timestamp,
+                    "Student_ID": _safe_str(student_id),
+                    "Direction": _safe_str(direction),
+                    "Source_Text": _safe_str(source_text),
+                    "Target_Text": _safe_str(target_text),
+                    "Category": _safe_str(err.get("category", "")),
+                    "Error_Code": _safe_str(err.get("error_code", "")),
+                    "Error_Name": _safe_str(err.get("error_name", "")),
+                    "Severity": _safe_str(err.get("severity", "")),
+                    "Problematic_Segment": _safe_str(err.get("problematic_segment", "")),
+                    "Reason": _safe_str(err.get("reason", "")),
+                    "Revised_Target": revised
+                }
             })
-            
-    df_new = pd.DataFrame(records)
-    # 【修复报错：强制所有读写操作使用 utf_8_sig 编码，防止 Windows 报 ascii 错误】
-    if not os.path.exists(LOG_FILE):
-        df_new.to_csv(LOG_FILE, index=False, encoding="utf_8_sig")
-    else:
-        df_new.to_csv(LOG_FILE, mode="a", header=False, index=False, encoding="utf_8_sig")
+
+    try:
+        token = get_feishu_tenant_token(cfg["app_id"], cfg["app_secret"])
+        app_token = get_effective_app_token(token, cfg["app_token"], cfg["table_id"])
+        url = (
+            f"https://open.feishu.cn/open-apis/bitable/v1/apps/"
+            f"{app_token}/tables/{cfg['table_id']}/records/batch_create"
+        )
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json; charset=utf-8"
+        }
+        resp = requests.post(url, headers=headers, json={"records": feishu_records}, timeout=15)
+        res_json = resp.json()
+        if res_json.get("code") == 0:
+            return True, f"成功同步 {len(feishu_records)} 条记录至飞书多维表格"
+        return False, f"飞书写入报错 (code={res_json.get('code')}): {res_json.get('msg')}"
+    except Exception as e:
+        return False, f"飞书接口请求异常: {str(e)}"
+
+
+def load_logs_from_feishu():
+    """从飞书多维表格拉取全量归档数据，供教师后台预览与 CSV 导出"""
+    cfg = get_feishu_config()
+    if not cfg:
+        return pd.DataFrame(columns=COLUMNS_ORDER), "尚未配置飞书 Secrets"
+
+    try:
+        token = get_feishu_tenant_token(cfg["app_id"], cfg["app_secret"])
+        app_token = get_effective_app_token(token, cfg["app_token"], cfg["table_id"])
+        headers = {"Authorization": f"Bearer {token}"}
+        all_rows = []
+        page_token = None
+
+        while True:
+            url = (
+                f"https://open.feishu.cn/open-apis/bitable/v1/apps/"
+                f"{app_token}/tables/{cfg['table_id']}/records?page_size=500"
+            )
+            if page_token:
+                url += f"&page_token={page_token}"
+
+            resp = requests.get(url, headers=headers, timeout=15)
+            res_json = resp.json()
+            if res_json.get("code") != 0:
+                return pd.DataFrame(columns=COLUMNS_ORDER), (
+                    f"读取失败 (code={res_json.get('code')}): {res_json.get('msg')}"
+                )
+
+            data = res_json.get("data", {})
+            for item in data.get("items", []):
+                raw_fields = item.get("fields", {})
+                row = {k: _normalize_cell(v) for k, v in raw_fields.items()}
+                all_rows.append(row)
+
+            if data.get("has_more"):
+                page_token = data.get("page_token")
+            else:
+                break
+
+        if not all_rows:
+            return pd.DataFrame(columns=COLUMNS_ORDER), None
+
+        df = pd.DataFrame(all_rows)
+        # 补齐可能为空的列，并按标准列序输出
+        for col in COLUMNS_ORDER:
+            if col not in df.columns:
+                df[col] = ""
+        return df[COLUMNS_ORDER], None
+    except Exception as e:
+        return pd.DataFrame(columns=COLUMNS_ORDER), f"读取异常: {str(e)}"
+
 
 # -----------------------------
-# 3. 核心 Prompt 与评估逻辑
+# 4. 幻觉后处理过滤逻辑
 # -----------------------------
-def analyze_translation(client, source_text, target_text, model, direction):
+def filter_hallucinated_errors(errors, target_text):
+    """过滤模型常见的字符级幻觉与无中生有报错"""
+    cleaned = []
+    for err in errors:
+        code = _safe_str(err.get("error_code", "")).strip()
+        seg = _safe_str(err.get("problematic_segment", "")).strip()
+        reason = _safe_str(err.get("reason", "")).strip()
+
+        # 1. 过滤自相矛盾的“缺空格”误报
+        if code == "3.1" and seg:
+            if ("missing space" in reason.lower() or "缺少空格" in reason) and " " in seg:
+                continue
+
+        # 2. 除漏译(1.2)外，若模型摘录的出错片段并不存在于学生译文中，直接过滤
+        if code != "1.2" and seg:
+            trimmed_seg = seg.strip("'\"`“”‘’")
+            if seg not in target_text and trimmed_seg not in target_text:
+                continue
+
+        cleaned.append(err)
+    return cleaned
+
+
+# -----------------------------
+# 5. 核心 Prompt 与评估逻辑
+# -----------------------------
+def analyze_translation(client, source_text, target_text, model, direction, philosophy_mode=False):
     if direction == "汉译英 (C-E)":
-        prompt_template = """
-        你是一名权威的高校翻译专业学术审稿人与教学专家。请基于以下 MQM 框架对学生的【汉译英】译文进行质量评估：
-        
+        special_instruction = ""
+        if philosophy_mode:
+            special_instruction = """
+        【特别诊断指令（中国哲学典籍模式）】
+        当前语料为中国古典哲学文本（如涉及“理”“气”等核心范畴的王夫之哲学文本）。请重点关注核心义理与文化内涵的准确传递，避免使用机械的容器隐喻（container metaphor）和僵化的二元对立句法结构，倡导重过程、非二元对立的翻译策略。
+        """
+
+        prompt_template = f"""
+        你是一名严谨、专业的高校英汉笔译教学专家。请基于以下 MQM 框架对学生的【汉译英】译文进行客观评估：
+
         【MQM 错误分类及严重度定义】
         1. Accuracy:
            - 1.1 Mistranslation (Major): 核心语义误译。
            - 1.2 Omission (Major): 关键信息漏译。
            - 1.3 Addition (Minor): 无中生有的增译。
         2. Fluency:
-           - 2.1 Grammatical Error (Minor): 英语语法错误（时态、冠词、主谓一致等）。
+           - 2.1 Grammatical Error (Minor): 英语语法错误（时态、冠词、主谓一致、单复数等）。
            - 2.2 Lexical Error (Minor): 选词不当或搭配不自然。
-           - 2.3 Stylistic Error (Major): 中式英语 (Chinglish)，表达生硬。
+           - 2.3 Stylistic Error (Major): 明显的中式英语 (Chinglish) 或表达生硬。
            - 2.4 Misordering (Minor): 语序错误。
         3. Locale:
-           - 3.1 Orthographic Error (Trivial): 拼写、大小写或标点错误。
+           - 3.1 Orthographic Error (Trivial): 确凿的拼写、大小写、空格或标点错误。
         4. Style:
-           - 3.2 Pragmatic Error (Minor): 语用错误，语气或正式程度不符。
+           - 3.2 Pragmatic Error (Minor): 语用错误，语气或正式程度明显不符。
+        {special_instruction}
 
-        【特别诊断指令】
-        在诊断中国哲学语料（如涉及“理”、“气”等概念的王夫之哲学文本）时，请特别关注文化内涵的准确传递。严禁使用集装箱式隐喻 (container metaphors) 和二元对立的句法结构，必须采用重过程、非二元对立的翻译策略，确保价值对齐。
+        【严格评审准则（必须遵守）】
+        1. 允许零报错：如果学生译文忠实原文、语法正确、表达自然，请务必返回空数组 "errors": []，严禁为了凑数而吹毛求疵或捏造错误。
+        2. 尊重题干提示词：若中文原文括号内已给出指定英文参考词（如“孝道（filial piety）”“道德规范（code of ethics）”），学生使用该词及其合理的单复数/时态变形均视为完全正确，严禁将其判为选词或风格错误。
+        3. 严禁拼写幻觉：标注 3.1 Orthographic Error 前，必须逐字符核对原片段；若建议修改的拼写/空格与学生原译文完全一致，禁止输出该条目。
+        4. 输出语言规范：reason 和 overall_comment 必须全部使用专业、流畅的简体中文撰写，禁止无故中英夹杂（引用学生译文原词或规范术语时除外）。
 
         【输入内容】
         - 中文原文: {source_text}
         - 学生英译文: {target_text}
         """
     else:
-        prompt_template = """
-        你是一名权威的高校翻译专业学术审稿人与教学专家。请基于以下 MQM 框架对学生的【英译汉】译文进行质量评估：
-        
+        prompt_template = f"""
+        你是一名严谨、专业的高校英汉笔译教学专家。请基于以下 MQM 框架对学生的【英译汉】译文进行客观评估：
+
         【MQM 错误分类及严重度定义】
         1. Accuracy:
            - 1.1 Mistranslation (Major): 核心语义误译（如习语、多义词误判）。
@@ -121,12 +356,17 @@ def analyze_translation(client, source_text, target_text, model, direction):
         2. Fluency (重点关注汉语地道性):
            - 2.1 Grammatical Error (Minor): 汉语语法错误（如成分残缺、搭配不当）。
            - 2.2 Lexical Error (Minor): 选词不当（如书面语与口语混用，成语使用不当）。
-           - 2.3 Stylistic Error (Major): 翻译腔 / 欧化汉语 (Translationese)。如生硬的结构、滥用“被”字句、滥用代词等。
-           - 2.4 Misordering (Minor): 句法结构错乱。定语从句或状语从句未按汉语逻辑前置或拆分。
+           - 2.3 Stylistic Error (Major): 翻译腔 / 欧化汉语（如生硬的长定语、滥用“被”字句、滥用代词等）。
+           - 2.4 Misordering (Minor): 句法结构错乱，未按汉语逻辑重组语序。
         3. Locale:
-           - 3.1 Orthographic Error (Trivial): 错别字，中英文标点混用（如中文句末使用英文句点）。
+           - 3.1 Orthographic Error (Trivial): 错别字、中英文标点混用。
         4. Style:
-           - 3.2 Pragmatic Error (Minor): 语用及文体不符。
+           - 3.2 Pragmatic Error (Minor): 语用及文体明显不符。
+
+        【严格评审准则（必须遵守）】
+        1. 允许零报错：如果学生译文忠实原文、符合汉语表达习惯，请务必返回空数组 "errors": []，严禁吹毛求疵或捏造错误。
+        2. 严禁字符幻觉：标注 3.1 错误前必须逐字核对，若无实质错别字或标点错误，禁止输出。
+        3. 输出语言规范：reason 和 overall_comment 必须全部使用专业、流畅的简体中文撰写。
 
         【输入内容】
         - 英文原文: {source_text}
@@ -134,8 +374,8 @@ def analyze_translation(client, source_text, target_text, model, direction):
         """
 
     json_instruction = """
-    【要求】
-    请务必以严格的 JSON 格式输出，包含以下键值：
+    【输出格式要求】
+    请务必以严格的 JSON 格式输出（不要包含多余说明文字），包含以下键值：
     {
         "errors": [
             {
@@ -143,95 +383,137 @@ def analyze_translation(client, source_text, target_text, model, direction):
                 "error_code": "编号（如 2.3）",
                 "error_name": "名称（如 Stylistic Error）",
                 "severity": "严重度（Major / Minor / Trivial）",
-                "problematic_segment": "译文中出错的具体词或句段",
-                "reason": "结合翻译理论与错误成因的深度剖析"
+                "problematic_segment": "必须精确摘录自学生译文的出错片段（漏译可留空）",
+                "reason": "使用简体中文撰写，结合翻译技巧给出清晰、准确的成因剖析与修改思路"
             }
         ],
-        "overall_comment": "针对学生本次翻译的综合教学评语",
-        "revised_translation": "规范化、地道的参考修改译文"
+        "overall_comment": "使用简体中文撰写，针对学生本次翻译的综合教学评语",
+        "revised_translation": "规范化、地道的参考译文（若原译文已很优秀，可保留原译文或给出更精炼的润色版本）"
     }
+    注意：若译文没有明显错误，"errors" 字段必须严格返回 []。
     """
-    
-    full_prompt = prompt_template.format(source_text=source_text, target_text=target_text) + json_instruction
-    
+
+    full_prompt = prompt_template + json_instruction
+
     response = client.chat.completions.create(
         model=model,
         messages=[
-            {"role": "system", "content": "You are a professional translation evaluation AI. Always output valid JSON strictly matching the requested format."},
+            {
+                "role": "system",
+                "content": "你是一名严谨客观的高校翻译教学与质量评估专家。请始终使用简体中文进行分析和点评，并严格按照要求的 JSON 结构输出，严禁无中生有地编造错误。"
+            },
             {"role": "user", "content": full_prompt}
         ],
         temperature=0.1,
         response_format={"type": "json_object"}
     )
-    return json.loads(response.choices[0].message.content)
+
+    raw_content = response.choices[0].message.content.strip()
+    if raw_content.startswith("```"):
+        raw_content = raw_content.strip("`").replace("json", "", 1).strip()
+
+    result = json.loads(raw_content)
+    result["errors"] = filter_hallucinated_errors(result.get("errors", []), target_text)
+    return result
+
 
 # -----------------------------
-# 4. 界面交互布局
+# 6. 界面交互布局
 # -----------------------------
 col1, col2 = st.columns([1, 1])
 
 with col1:
     st.subheader("📥 翻译实践区")
-    student_id = st.text_input("学生学号/标识", value="Student_01", help="自动记录至后台实证数据池")
-    
+    student_id = st.text_input("学生学号/标识", value="Student_01", help="自动记录至飞书云端实证数据池")
+
     src_label = "中文原文" if "C-E" in translation_direction else "英文原文"
     tgt_label = "学生英译文" if "C-E" in translation_direction else "学生中译文"
-    
+
     source_text = st.text_area(src_label, height=120)
     student_text = st.text_area(tgt_label, height=120)
-    
+
     submit_btn = st.button("🚀 提交 AI 诊断", type="primary", use_container_width=True)
 
 with col2:
-    # 【修改3：更新面板标题】
     st.subheader("📋 AI诊断报告")
     if submit_btn:
-        # 添加容错：如果用户忘记在代码里改 API Key
         if not api_key or api_key == "在这里填入你申请的智谱API_Key":
-            st.warning("⚠️ 教师尚未在后台配置有效的 API Key，系统暂时无法提供诊断。")
+            st.warning("⚠️ 教师尚未在后台配置有效的智谱 API Key，系统暂时无法提供诊断。")
         elif not source_text.strip() or not student_text.strip():
             st.warning("⚠️ 原文与译文均不能为空。")
         else:
-            with st.spinner(f"AI 助教正在依据 MQM 标准进行 {translation_direction} 深度诊断..."):
+            with st.spinner(f"AI 助教正在使用 {model_name} 进行 {translation_direction} 诊断..."):
                 try:
                     client = ZhipuAI(api_key=api_key)
-                    result = analyze_translation(client, source_text, student_text, model_name, translation_direction)
-                    
-                    save_log(student_id, translation_direction, source_text, student_text, result)
-                    
-                    errors = result.get("errors", [])
-                    if errors:
-                        st.error(f"🔍 检测到 {len(errors)} 处典型错误：")
-                        for idx, err in enumerate(errors, 1):
-                            with st.expander(f"[{err.get('error_code')}] {err.get('error_name')} ({err.get('severity')})", expanded=True):
-                                st.markdown(f"**🔴 出错片段：** `{err.get('problematic_segment', 'N/A')}`")
-                                st.markdown(f"**📖 成因剖析：** {err.get('reason', '')}")
+                    result = analyze_translation(
+                        client,
+                        source_text,
+                        student_text,
+                        model_name,
+                        translation_direction,
+                        philosophy_mode=enable_philosophy_mode
+                    )
+                    ok, msg = save_log(
+                        student_id,
+                        translation_direction,
+                        source_text,
+                        student_text,
+                        result
+                    )
+                    st.session_state.last_result = result
+                    if ok:
+                        st.toast(f"✅ {msg}")
                     else:
-                        st.success("🎉 译文质量极佳，未检测到显著错误！")
-
-                    st.markdown("---")
-                    # 【修改3：更新优化建议标题】
-                    st.markdown("#### 💡 优化建议")
-                    st.info(f"**参考译文：** {result.get('revised_translation')}")
-                    st.caption(f"**教学评语：** {result.get('overall_comment')}")
-                    st.toast("评估完成，结果已自动归档至科研数据集！")
-
+                        st.warning(f"⚠️ 诊断已完成，但云端保存失败：{msg}")
                 except Exception as e:
                     st.error(f"系统调用异常: {str(e)}")
 
+    # 从 session_state 渲染报告，避免页面交互刷新时报告消失
+    if st.session_state.last_result is not None:
+        result = st.session_state.last_result
+        errors = result.get("errors", [])
+        if errors:
+            st.error(f"🔍 检测到 {len(errors)} 处典型错误：")
+            for err in errors:
+                with st.expander(
+                    f"[{err.get('error_code')}] {err.get('error_name')} ({err.get('severity')})",
+                    expanded=True
+                ):
+                    st.markdown(f"**🔴 出错片段：** `{err.get('problematic_segment', 'N/A')}`")
+                    st.markdown(f"**📖 成因剖析：** {err.get('reason', '')}")
+        else:
+            st.success("🎉 译文质量极佳，未检测到显著错误！")
+
+        st.markdown("---")
+        st.markdown("#### 💡 优化建议")
+        st.info(f"**参考译文：** {result.get('revised_translation', '')}")
+        st.caption(f"**教学评语：** {result.get('overall_comment', '')}")
+
 # -----------------------------
-# 5. 教师后台数据池
+# 7. 教师后台数据池（实时拉取飞书云端数据）
 # -----------------------------
 st.divider()
-if os.path.exists(LOG_FILE):
-    with st.expander("📁 教师后台：翻译过程语料与诊断日志下载 (CSV)"):
-        # 【修复报错：读取 CSV 时也加上 utf_8_sig 编码】
-        df_logs = pd.read_csv(LOG_FILE, encoding="utf_8_sig")
-        st.dataframe(df_logs.tail(10), use_container_width=True)
-        csv_data = df_logs.to_csv(index=False, encoding='utf_8_sig')
-        st.download_button(
-            label="⬇️ 导出完整标注数据集 (用于实证类论文分析)",
-            data=csv_data,
-            file_name="MQM_AI_TPACK_Dataset.csv",
-            mime="text/csv",
-        )
+st.subheader("📁 教师后台：飞书云端语料与诊断日志")
+
+if st.button("🔄 刷新云端数据集"):
+    st.cache_data.clear()
+    st.session_state.resolved_app_tokens = {}
+
+df_logs, load_err = load_logs_from_feishu()
+
+if load_err:
+    st.warning(f"⚠️ 暂无法连接飞书数据池：{load_err}")
+elif df_logs.empty:
+    st.info("📭 飞书多维表格目前为空。提交一次 AI 诊断后，点击上方「刷新云端数据集」即可预览并导出。")
+else:
+    st.caption(f"☁️ 当前飞书云端已永久归档 **{len(df_logs)}** 条诊断记录")
+    st.dataframe(df_logs.tail(20), use_container_width=True)
+
+    csv_bytes = df_logs.to_csv(index=False).encode("utf-8-sig")
+    st.download_button(
+        label="⬇️ 导出云端完整标注数据集 (CSV)",
+        data=csv_bytes,
+        file_name=f"MQM_AI_TPACK_Dataset_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
+        mime="text/csv",
+        type="secondary"
+    )
