@@ -319,6 +319,8 @@ def _is_switchable_api_error(err_text):
 def _parse_json_response(raw_content):
     """稳健提取模型输出的 JSON，兼容偶发 Markdown 代码块包裹"""
     text = (raw_content or "").strip()
+    if not text:
+        raise ValueError("模型返回正文为空")
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
         text = re.sub(r"\s*```$", "", text)
@@ -329,6 +331,62 @@ def _parse_json_response(raw_content):
         if match:
             return json.loads(match.group(0))
         raise
+
+
+def _call_zhipu_safely(client, model, messages, temperature):
+    """调用智谱接口，并在推理模型返回空正文时自动进行兼容重试"""
+    is_glm5 = model.startswith("glm-5")
+    max_toks = 8192 if is_glm5 else 4096
+
+    # 第 1 次尝试：标准 JSON 模式（glm-5 系列放宽 max_tokens 防止深度思考耗尽额度）
+    response = client.chat.completions.create(
+        model=model,
+        messages=messages,
+        temperature=temperature,
+        max_tokens=max_toks,
+        response_format={"type": "json_object"},
+    )
+    choice = response.choices[0]
+    raw_content = (getattr(choice.message, "content", None) or "").strip()
+    finish_reason = getattr(choice, "finish_reason", None)
+
+    if raw_content:
+        return raw_content
+
+    # 若为空且属于平台内容审核拦截，直接给出明确提示
+    if finish_reason == "sensitive":
+        raise RuntimeError(
+            f"模型 `{model}` 返回空正文（finish_reason=sensitive），"
+            "当前古籍文本可能触发了平台内容审核（如涉及“夷狄/中国”等敏感字眼），可尝试换用 glm-5.3-flash 或免费模型测试。"
+        )
+
+    # 第 2 次抢救重试：关闭深度思考并移除 response_format，规避思考耗尽或 JSON 模式冲突
+    if is_glm5:
+        try:
+            resp_retry = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=4096,
+                extra_body={"thinking": {"type": "disabled"}},
+            )
+        except Exception:
+            resp_retry = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=4096,
+            )
+        choice2 = resp_retry.choices[0]
+        raw_content2 = (getattr(choice2.message, "content", None) or "").strip()
+        finish_reason2 = getattr(choice2, "finish_reason", None)
+        if raw_content2:
+            return raw_content2
+        finish_reason = finish_reason2
+
+    raise RuntimeError(
+        f"模型 `{model}` 返回了空正文（finish_reason={finish_reason}），无法解析 JSON。"
+    )
 
 
 def filter_hallucinated_errors(errors, target_text):
@@ -456,24 +514,16 @@ def analyze_translation(client, source_text, target_text, model, direction, phil
     注意：若译文没有明显错误，"errors" 字段必须严格返回 []。
     """
 
-    full_prompt = prompt_template + json_instruction
+    messages = [
+        {
+            "role": "system",
+            "content": "你是一名严谨客观的高校翻译教学与质量评估专家。请始终使用简体中文进行分析和点评，并严格按照要求的 JSON 结构输出，严禁无中生有地编造错误。"
+        },
+        {"role": "user", "content": prompt_template + json_instruction}
+    ]
 
-    create_kwargs = {
-        "model": model,
-        "messages": [
-            {
-                "role": "system",
-                "content": "你是一名严谨客观的高校翻译教学与质量评估专家。请始终使用简体中文进行分析和点评，并严格按照要求的 JSON 结构输出，严禁无中生有地编造错误。"
-            },
-            {"role": "user", "content": full_prompt}
-        ],
-        "temperature": 0.2 if model == "glm-5.4" else 0.1,
-        "max_tokens": 4096,
-        "response_format": {"type": "json_object"},
-    }
-
-    response = client.chat.completions.create(**create_kwargs)
-    raw_content = response.choices[0].message.content
+    temp = 0.2 if model == "glm-5.4" else 0.1
+    raw_content = _call_zhipu_safely(client, model, messages, temp)
     result = _parse_json_response(raw_content)
     result["errors"] = filter_hallucinated_errors(result.get("errors", []), target_text)
     return result
@@ -504,9 +554,14 @@ with col2:
         elif not source_text.strip() or not student_text.strip():
             st.warning("⚠️ 原文与译文均不能为空。")
         else:
-            candidate_models = get_fallback_models(active_model)
+            # 手动指定模型时只测用户指定的模型；智能分级路由时才启用多模型容灾队列
+            candidate_models = (
+                get_fallback_models(active_model)
+                if routing_mode == "智能分级路由（推荐）"
+                else [active_model]
+            )
             spinner_tip = (
-                f"正在调用旗舰推理模型 {active_model} 进行深度哲学义理诊断（约需 10–25 秒）..."
+                f"正在调用旗舰推理模型 {active_model} 进行深度哲学义理诊断（约需 10–30 秒）..."
                 if active_model == "glm-5.4"
                 else f"AI 助教正在使用 {active_model} 进行 {translation_direction} 诊断..."
             )
@@ -562,11 +617,15 @@ with col2:
                     else:
                         st.warning(f"⚠️ 诊断已完成，但云端保存失败：{msg}")
                 else:
-                    # 本次调用彻底失败时清空旧结果，避免残留上一条的绿色成功卡片误导学生
                     st.session_state.last_result = None
                     st.session_state.last_used_model = None
                     st.session_state.last_fallback_note = ""
-                    st.error(f"系统调用异常（已尝试备用模型仍受限，请稍后几秒重试）: {str(last_error)}")
+                    if fallback_reasons:
+                        st.error(
+                            f"系统调用异常（已依次尝试 {' → '.join(fallback_reasons)} 仍未成功）: {str(last_error)}"
+                        )
+                    else:
+                        st.error(f"模型 `{active_model}` 调用异常: {str(last_error)}")
 
     if st.session_state.last_result is not None:
         result = st.session_state.last_result
