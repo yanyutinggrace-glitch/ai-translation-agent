@@ -1,5 +1,6 @@
 import json
 import re
+import time
 from datetime import datetime
 
 import pandas as pd
@@ -24,10 +25,12 @@ if "last_result" not in st.session_state:
     st.session_state.last_result = None
 if "last_used_model" not in st.session_state:
     st.session_state.last_used_model = None
+if "last_fallback_note" not in st.session_state:
+    st.session_state.last_fallback_note = ""
 if "resolved_app_tokens" not in st.session_state:
     st.session_state.resolved_app_tokens = {}
 
-# 与飞书多维表格完全一致的 12 列字段名（请勿随意更改，避免 FieldNameNotFound）
+# 与飞书多维表格完全一致的 12 列字段名
 COLUMNS_ORDER = [
     "Timestamp", "Student_ID", "Direction", "Source_Text", "Target_Text",
     "Category", "Error_Code", "Error_Name", "Severity",
@@ -66,7 +69,7 @@ with st.sidebar:
         "调度策略",
         ["智能分级路由（推荐）", "手动指定模型"],
         index=0,
-        help="智能分级：常规练习用免费模型，开启哲学典籍专项时自动切换旗舰付费模型"
+        help="智能分级：常规练习用免费模型，开启哲学典籍专项时自动切换旗舰付费模型；若遇高峰拥堵(1305)将自动切换备用模型"
     )
 
     if routing_mode == "智能分级路由（推荐）":
@@ -78,15 +81,15 @@ with st.sidebar:
         )
         active_model = pro_model if enable_philosophy_mode else FREE_DEFAULT_MODEL
         if enable_philosophy_mode:
-            st.info(f"🧠 典籍专项已开启，当前调用：**`{active_model}`**（付费高阶）")
+            st.info(f"🧠 典籍专项已开启，首选调用：**`{active_model}`**（拥堵自动容灾）")
         else:
-            st.success(f"⚡ 常规练习模式，当前调用：**`{active_model}`**（免费）")
+            st.success(f"⚡ 常规练习模式，首选调用：**`{active_model}`**（拥堵自动切备用免费模型）")
     else:
         active_model = st.selectbox(
             "手动选择大模型",
-            ["glm-4.7-flash", "glm-5.4", "glm-5.3-flash", "glm-4-flash-250414"],
+            ["glm-4-flash-250414", "glm-4.7-flash", "glm-4-flash", "glm-5.4", "glm-5.3-flash"],
             index=0,
-            help="glm-4.7-flash / glm-4-flash-250414 免费；glm-5.4 / glm-5.3-flash 需账户有余额"
+            help="前三个为免费模型（glm-4-flash-250414 并发更稳）；后两个为付费高阶模型"
         )
 
 # -----------------------------
@@ -293,8 +296,26 @@ def load_logs_from_feishu():
 
 
 # -----------------------------
-# 4. JSON 解析与幻觉过滤逻辑
+# 4. 容灾队列、JSON 解析与幻觉过滤
 # -----------------------------
+def get_fallback_models(primary_model):
+    """遇到 1305 高峰拥堵或 1113 余额不足时，按优先级顺次自动切换模型"""
+    chains = {
+        "glm-5.4": ["glm-5.4", "glm-5.3-flash", "glm-4.7-flash", "glm-4-flash-250414", "glm-4-flash"],
+        "glm-5.3-flash": ["glm-5.3-flash", "glm-4.7-flash", "glm-4-flash-250414", "glm-4-flash"],
+        "glm-4.7-flash": ["glm-4.7-flash", "glm-4-flash-250414", "glm-4-flash"],
+        "glm-4-flash-250414": ["glm-4-flash-250414", "glm-4-flash", "glm-4.7-flash"],
+        "glm-4-flash": ["glm-4-flash", "glm-4-flash-250414", "glm-4.7-flash"],
+    }
+    return chains.get(primary_model, [primary_model, "glm-4-flash-250414", "glm-4-flash"])
+
+
+def _is_switchable_api_error(err_text):
+    """判断是否属于可自动切换备用模型的错误（拥堵 1305 / 限流 429 / 余额不足 1113）"""
+    keywords = ["1305", "429", "访问量过大", "请求过多", "1113", "余额不足", "无可用资源包"]
+    return any(k in err_text for k in keywords)
+
+
 def _parse_json_response(raw_content):
     """稳健提取模型输出的 JSON，兼容偶发 Markdown 代码块包裹"""
     text = (raw_content or "").strip()
@@ -318,12 +339,10 @@ def filter_hallucinated_errors(errors, target_text):
         seg = _safe_str(err.get("problematic_segment", "")).strip()
         reason = _safe_str(err.get("reason", "")).strip()
 
-        # 1. 过滤自相矛盾的“缺空格”误报
         if code == "3.1" and seg:
             if ("missing space" in reason.lower() or "缺少空格" in reason) and " " in seg:
                 continue
 
-        # 2. 除漏译(1.2)外，若模型摘录的出错片段并不存在于学生译文中，直接过滤
         if code != "1.2" and seg:
             trimmed_seg = seg.strip("'\"`“”‘’")
             if seg not in target_text and trimmed_seg not in target_text:
@@ -439,7 +458,6 @@ def analyze_translation(client, source_text, target_text, model, direction, phil
 
     full_prompt = prompt_template + json_instruction
 
-    # glm-5.4 默认开启深度思考，适当提高 max_tokens 防止思考消耗导致 JSON 截断
     create_kwargs = {
         "model": model,
         "messages": [
@@ -486,44 +504,42 @@ with col2:
         elif not source_text.strip() or not student_text.strip():
             st.warning("⚠️ 原文与译文均不能为空。")
         else:
-            used_model = active_model
+            candidate_models = get_fallback_models(active_model)
             spinner_tip = (
                 f"正在调用旗舰推理模型 {active_model} 进行深度哲学义理诊断（约需 10–25 秒）..."
                 if active_model == "glm-5.4"
                 else f"AI 助教正在使用 {active_model} 进行 {translation_direction} 诊断..."
             )
             with st.spinner(spinner_tip):
-                try:
-                    client = ZhipuAI(api_key=api_key)
+                client = ZhipuAI(api_key=api_key)
+                result = None
+                used_model = None
+                fallback_reasons = []
+                last_error = None
+
+                for idx, candidate in enumerate(candidate_models):
                     try:
                         result = analyze_translation(
                             client,
                             source_text,
                             student_text,
-                            active_model,
+                            candidate,
                             translation_direction,
                             philosophy_mode=enable_philosophy_mode
                         )
+                        used_model = candidate
+                        break
                     except Exception as api_err:
                         err_text = str(api_err)
-                        # 若付费模型余额不足 (code 1113)，自动优雅降级为免费模型，保障演示不中断
-                        if active_model != FREE_DEFAULT_MODEL and ("1113" in err_text or "余额不足" in err_text):
-                            st.warning(
-                                f"⚠️ 付费模型 `{active_model}` 余额不足或无可用资源包，已自动降级为免费模型 "
-                                f"`{FREE_DEFAULT_MODEL}` 完成本次诊断。请在智谱控制台充值后启用高阶诊断。"
-                            )
-                            used_model = FREE_DEFAULT_MODEL
-                            result = analyze_translation(
-                                client,
-                                source_text,
-                                student_text,
-                                used_model,
-                                translation_direction,
-                                philosophy_mode=enable_philosophy_mode
-                            )
-                        else:
-                            raise
+                        last_error = api_err
+                        if _is_switchable_api_error(err_text) and idx < len(candidate_models) - 1:
+                            reason_tag = "余额不足(1113)" if ("1113" in err_text or "余额不足" in err_text) else "高峰拥堵(1305)"
+                            fallback_reasons.append(f"`{candidate}` {reason_tag}")
+                            time.sleep(0.6)
+                            continue
+                        break
 
+                if result is not None:
                     ok, msg = save_log(
                         student_id,
                         translation_direction,
@@ -533,15 +549,29 @@ with col2:
                     )
                     st.session_state.last_result = result
                     st.session_state.last_used_model = used_model
+                    if fallback_reasons:
+                        st.session_state.last_fallback_note = (
+                            f"主模型触发限流或余额限制（{' → '.join(fallback_reasons)}），"
+                            f"已自动无感切换至 **`{used_model}`** 完成本次诊断。"
+                        )
+                    else:
+                        st.session_state.last_fallback_note = ""
+
                     if ok:
                         st.toast(f"✅ {msg}")
                     else:
                         st.warning(f"⚠️ 诊断已完成，但云端保存失败：{msg}")
-                except Exception as e:
-                    st.error(f"系统调用异常: {str(e)}")
+                else:
+                    # 本次调用彻底失败时清空旧结果，避免残留上一条的绿色成功卡片误导学生
+                    st.session_state.last_result = None
+                    st.session_state.last_used_model = None
+                    st.session_state.last_fallback_note = ""
+                    st.error(f"系统调用异常（已尝试备用模型仍受限，请稍后几秒重试）: {str(last_error)}")
 
     if st.session_state.last_result is not None:
         result = st.session_state.last_result
+        if st.session_state.last_fallback_note:
+            st.info(f"🔀 {st.session_state.last_fallback_note}")
         if st.session_state.last_used_model:
             st.caption(f"本次诊断执行模型：`{st.session_state.last_used_model}`")
 
